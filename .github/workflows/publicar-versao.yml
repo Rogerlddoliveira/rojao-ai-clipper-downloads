@@ -1,0 +1,390 @@
+# Gera o instalador do Rojão AI Clipper para Windows e Mac (Apple Silicon e
+# Intel) nas máquinas do GitHub e, se pedido, publica a versão para os
+# clientes (aviso de atualização + botões Baixar do site).
+#
+# Como usar: GitHub → Actions → "Publicar versão" → Run workflow.
+# Segredos necessários (Settings → Secrets and variables → Actions):
+#   TAURI_SIGNING_PRIVATE_KEY           conteúdo de ~/.tauri/rojao-updater.key
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  conteúdo de ~/.tauri/rojao-updater.password.txt
+#   RELEASE_TOKEN                       valor em ~/.tauri/github-release-token.txt
+#   SOURCE_REPO_TOKEN                   token fine-grained: Contents leitura+escrita no repositório privado rojao-ai-clipper
+name: Publicar versão
+
+# Roda no repositório PÚBLICO de downloads (minutos do Actions grátis). O código continua
+# no repositório privado e é baixado com o segredo SOURCE_REPO_TOKEN. Só roda quando
+# o dono dispara (workflow_dispatch): pedidos de terceiros (pull request) não executam nada.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versão nova (ex.: 0.2.0). Precisa ser maior que a atual."
+        required: true
+      notes:
+        description: "Novidades para o cliente, separadas por ponto e vírgula (;)"
+        required: true
+      publish:
+        description: "Publicar para os clientes? (desmarque para só gerar e testar o instalador)"
+        type: boolean
+        default: true
+      mac:
+        description: "Gerar também a versão para Mac?"
+        type: boolean
+        default: true
+      ref:
+        description: "Branch ou commit do código (repositório privado)"
+        default: main
+
+permissions:
+  contents: write
+  actions: write  # apagar os artefatos depois de publicar
+
+env:
+  DOWNLOADS_REPO: ${{ github.repository }}
+  SOURCE_REPO: Rogerlddoliveira/rojao-ai-clipper
+
+jobs:
+  preparar:
+    name: Preparar
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.rascunho.outputs.id }}
+    steps:
+      - name: Rascunho da versão no repositório de downloads
+        id: rascunho
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo 'Sem token do repositório.'; exit 1; }
+          v="$(echo '${{ inputs.version }}' | xargs)"
+          if gh api "repos/$DOWNLOADS_REPO/releases/tags/v$v" > /dev/null 2>&1; then
+            echo "A versão v$v já está publicada no repositório de downloads."; exit 1
+          fi
+          # Rascunho velho da mesma versão (execução que falhou): sai antes.
+          gh api "repos/$DOWNLOADS_REPO/releases" --paginate --jq ".[] | select(.draft and .tag_name == \"v$v\") | .id" |
+            while read -r id; do gh api -X DELETE "repos/$DOWNLOADS_REPO/releases/$id"; done
+          id="$(gh api -X POST "repos/$DOWNLOADS_REPO/releases" -f tag_name="v$v" \
+            -f name="Rojão AI Clipper $v (em preparação)" -f body="Em preparação." -F draft=true --jq .id)"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Windows
+    needs: preparar
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Rogerlddoliveira/rojao-ai-clipper
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+
+      - name: Animações de chamada (pasta cta, fora do Git)
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+        run: |
+          gh release download insumos-build --repo "$SOURCE_REPO" --pattern cta.zip --dir $env:RUNNER_TEMP
+          Expand-Archive -LiteralPath (Join-Path $env:RUNNER_TEMP 'cta.zip') -DestinationPath . -Force
+
+      - name: Conferir a versão pedida
+        run: |
+          $v = '${{ inputs.version }}'.Trim()
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Use o formato 1.2.3 (veio '$v')." }
+          $cur = (Select-String -LiteralPath frontend/src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          if ([version]$v -le [version]$cur) { throw "A versão $v precisa ser maior que a atual ($cur)." }
+          "VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: frontend/src-tauri
+
+      - name: FFmpeg
+        run: |
+          $zip = "$env:RUNNER_TEMP\ffmpeg.zip"
+          Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP\ffmpeg"
+          $bin = (Get-ChildItem "$env:RUNNER_TEMP\ffmpeg" -Recurse -Filter ffmpeg.exe | Select-Object -First 1).DirectoryName
+          "FFMPEG_DIR=$bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Dependências do motor (Python)
+        run: |
+          python -m venv backend/.venv
+          backend/.venv/Scripts/python.exe -m pip install --upgrade pip
+          backend/.venv/Scripts/python.exe -m pip install -r backend/requirements-build.txt
+
+      - name: Dependências da tela (Node)
+        working-directory: frontend
+        run: npm ci
+
+      - name: Chave de assinatura das atualizações
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (-not $env:KEY) { throw 'Falta o segredo TAURI_SIGNING_PRIVATE_KEY.' }
+          New-Item -ItemType Directory -Force "$env:USERPROFILE\.tauri" | Out-Null
+          [IO.File]::WriteAllText("$env:USERPROFILE\.tauri\rojao-updater.key", $env:KEY)
+          [IO.File]::WriteAllText("$env:USERPROFILE\.tauri\rojao-updater.password.txt", $env:PASSWORD)
+
+      - name: Versão no app
+        run: |
+          $cargo = 'frontend/src-tauri/Cargo.toml'
+          $text = Get-Content -LiteralPath $cargo -Raw
+          $text = $text -replace '(?m)^version = "[^"]+"', "version = `"$env:VERSION`""
+          [IO.File]::WriteAllText((Resolve-Path $cargo), $text, (New-Object Text.UTF8Encoding($false)))
+
+      - name: Gerar o instalador
+        run: ./scripts/build-windows-installer.ps1 -SkipTests -SkipDependencyInstall -FfmpegDirectory $env:FFMPEG_DIR
+
+      - name: Separar instalador e assinatura
+        run: |
+          $nsis = 'frontend/src-tauri/target/release/bundle/nsis'
+          $setup = Get-ChildItem $nsis -Filter "*_$($env:VERSION)_*setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw 'Instalador não encontrado.' }
+          $public = "Rojao-AI-Clipper_$($env:VERSION)_x64-setup.exe"
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $setup.FullName "out/$public"
+          Copy-Item "$($setup.FullName).sig" "out/$public.sig"
+
+      # Os arquivos vão direto para um RASCUNHO da versão no repositório de
+      # downloads (invisível para os clientes até o passo "Publicar"). Os
+      # artefatos do Actions enchiam a cota de armazenamento (0,5 GB) e travavam
+      # a publicação por até 12 h (07/11/2026).
+      - name: Guardar no rascunho da versão
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.preparar.outputs.release_id }}
+        run: |
+          for f in out/*; do
+            n="$(basename "$f")"
+            code="$(curl -sS -o resposta.json -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+              --data-binary @"$f" "https://uploads.github.com/repos/$DOWNLOADS_REPO/releases/$RELEASE_ID/assets?name=$n")"
+            [ "$code" = 201 ] || { echo "Falha ao enviar $n ($code): $(head -c 300 resposta.json)"; exit 1; }
+            echo "Enviado: $n"
+          done
+
+  build-macos:
+    name: Mac (${{ matrix.arch }})
+    needs: preparar
+    if: ${{ inputs.mac }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            # macos-14 foi aposentado pelo GitHub em 11/2026 ("configuration not supported").
+            runner: macos-15
+            ffmpeg: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Rogerlddoliveira/rojao-ai-clipper
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+
+      - name: Animações de chamada (pasta cta, fora do Git)
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+        run: |
+          gh release download insumos-build --repo "$SOURCE_REPO" --pattern cta.zip --dir "$RUNNER_TEMP"
+          unzip -q -o "$RUNNER_TEMP/cta.zip" -d .
+
+      - name: Conferir a versão pedida
+        run: |
+          v="$(echo '${{ inputs.version }}' | xargs)"
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Use o formato 1.2.3 (veio '$v')."; exit 1; }
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: frontend/src-tauri
+
+      - name: FFmpeg estático para macOS
+        run: |
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          for tool in ffmpeg ffprobe; do
+            curl -fsSL "https://ffmpeg.martin-riedl.de/redirect/latest/macos/${{ matrix.ffmpeg }}/release/$tool.zip" -o "$RUNNER_TEMP/$tool.zip"
+            unzip -o -q "$RUNNER_TEMP/$tool.zip" -d "$RUNNER_TEMP/ffmpeg"
+          done
+          chmod +x "$RUNNER_TEMP/ffmpeg/ffmpeg" "$RUNNER_TEMP/ffmpeg/ffprobe"
+          "$RUNNER_TEMP/ffmpeg/ffmpeg" -version | head -1
+          echo "FFMPEG_DIR=$RUNNER_TEMP/ffmpeg" >> "$GITHUB_ENV"
+
+      - name: Dependências do motor (Python)
+        run: |
+          python -m venv backend/.venv
+          backend/.venv/bin/python -m pip install --upgrade pip
+          backend/.venv/bin/python -m pip install -r backend/requirements-build.txt
+
+      - name: Dependências da tela (Node)
+        working-directory: frontend
+        run: npm ci
+
+      - name: Versão no app
+        run: sed -i '' -E "s/^version = \"[^\"]+\"/version = \"$VERSION\"/" frontend/src-tauri/Cargo.toml
+
+      - name: Gerar o app e o .dmg
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bash scripts/build-macos.sh ${{ matrix.arch }}
+
+      - name: Separar .dmg e pacote de atualização
+        run: |
+          bundle="frontend/src-tauri/target/${{ matrix.arch }}-apple-darwin/release/bundle"
+          name="Rojao-AI-Clipper_${VERSION}_${{ matrix.arch }}"
+          mkdir -p out
+          cp "$(ls "$bundle"/dmg/*.dmg | head -1)" "out/$name.dmg"
+          cp "$(ls "$bundle"/macos/*.app.tar.gz | head -1)" "out/$name.app.tar.gz"
+          cp "$(ls "$bundle"/macos/*.app.tar.gz.sig | head -1)" "out/$name.app.tar.gz.sig"
+          ls -la out
+
+      # Os arquivos vão direto para um RASCUNHO da versão no repositório de
+      # downloads (invisível para os clientes até o passo "Publicar"). Os
+      # artefatos do Actions enchiam a cota de armazenamento (0,5 GB) e travavam
+      # a publicação por até 12 h (07/11/2026).
+      - name: Guardar no rascunho da versão
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.preparar.outputs.release_id }}
+        run: |
+          for f in out/*; do
+            n="$(basename "$f")"
+            code="$(curl -sS -o resposta.json -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+              --data-binary @"$f" "https://uploads.github.com/repos/$DOWNLOADS_REPO/releases/$RELEASE_ID/assets?name=$n")"
+            [ "$code" = 201 ] || { echo "Falha ao enviar $n ($code): $(head -c 300 resposta.json)"; exit 1; }
+            echo "Enviado: $n"
+          done
+
+  publicar:
+    name: Publicar
+    needs: [preparar, build, build-macos]
+    if: ${{ inputs.publish && !cancelled() && needs.build.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Rogerlddoliveira/rojao-ai-clipper
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+
+      - name: Assinaturas do rascunho
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.preparar.outputs.release_id }}
+        run: |
+          v="$(echo '${{ inputs.version }}' | xargs)"
+          # O GITHUB_ENV só vale nos passos SEGUINTES: aqui dentro, a variável local
+          # (em 07/11/2026 a conferência leu "out/.sig" e falhou com os arquivos baixados).
+          public="Rojao-AI-Clipper_${v}_x64-setup.exe"
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "PUBLIC_NAME=$public" >> "$GITHUB_ENV"
+          mkdir -p out
+          # Só as assinaturas (.sig) descem: os instaladores já estão no rascunho.
+          gh api "repos/$DOWNLOADS_REPO/releases/$RELEASE_ID/assets" --paginate --jq '.[] | "\(.id) \(.name)"' > assets.txt
+          while read -r id name; do
+            echo "No rascunho: $name"
+            case "$name" in
+              *.sig) curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' \
+                       -o "out/$name" "https://api.github.com/repos/$DOWNLOADS_REPO/releases/assets/$id" ;;
+            esac
+          done < assets.txt
+          [ -s "out/$public.sig" ] || { echo "Falta a assinatura do instalador do Windows."; exit 1; }
+          # As .sig não ficam na página pública: saem do rascunho só depois de conferidas.
+          grep '\.sig$' assets.txt | while read -r id name; do gh api -X DELETE "repos/$DOWNLOADS_REPO/releases/assets/$id" < /dev/null; done
+          ls -la out
+
+      - name: Enviar para o repositório de downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo 'Sem token do repositório.'; exit 1; }
+          body="$(echo "$NOTES" | tr ';' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' | sed 's/^/- /')"
+          gh api -X PATCH "repos/$DOWNLOADS_REPO/releases/${{ needs.preparar.outputs.release_id }}" \
+            -f tag_name="v$VERSION" -f name="Rojão AI Clipper $VERSION" -f body="$body" \
+            -F draft=false -f make_latest=true --jq '"Publicado: \(.html_url)"' 
+
+      - name: Avisar o site (clientes passam a ver a atualização)
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          base="https://github.com/$DOWNLOADS_REPO/releases/download/v$VERSION"
+          mac='{}'
+          for arch in aarch64 x86_64; do
+            name="Rojao-AI-Clipper_${VERSION}_${arch}"
+            if [ -f "out/$name.app.tar.gz.sig" ]; then
+              mac="$(jq -c --arg a "$arch" --arg dmg "$base/$name.dmg" --arg upd "$base/$name.app.tar.gz" \
+                --arg sig "$(tr -d '\n' < "out/$name.app.tar.gz.sig")" \
+                '. + {($a): {dmg_url: $dmg, update_url: $upd, signature: $sig}}' <<< "$mac")"
+            fi
+          done
+          payload="$(jq -n --arg v "$VERSION" --arg f "$PUBLIC_NAME" \
+            --arg sig "$(tr -d '\n' < "out/$PUBLIC_NAME.sig")" --arg url "$base/$PUBLIC_NAME" \
+            --arg notes "$NOTES" --argjson mac "$mac" \
+            '{version: $v, file: $f, signature: $sig, url: $url, mac: $mac,
+              notes: ($notes | split(";") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)))}')"
+          # O segredo pode ter vindo de um arquivo com quebra de linha no fim.
+          token="$(printf '%s' "$RELEASE_TOKEN" | tr -d '\r\n[:space:]')"
+          printf '%s' "$payload" > payload.json
+          echo "Pedido: $(wc -c < payload.json) bytes; JSON $(jq -e . payload.json > /dev/null && echo válido || echo INVÁLIDO)"
+          code="$(curl -sS -o resposta.txt -w '%{http_code}' -X POST 'https://rojaoaiclipper.com.br/api/publicar-versao.php' \
+            -H "X-Release-Token: $token" -H 'Content-Type: application/json; charset=utf-8' \
+            -A 'RojaoAIClipper-Publicacao/1.0' --data-binary @payload.json)"
+          echo "O site respondeu $code: $(head -c 500 resposta.txt)"
+          [ "$code" = 200 ]
+
+      - name: Guardar a versão nova no repositório
+        run: |
+          sed -i -E "0,/^version = \"[^\"]+\"/s//version = \"$VERSION\"/" frontend/src-tauri/Cargo.toml
+          perl -0pi -e "s/(name = \"rojao-ai-clipper\"\nversion = \")[^\"]+/\${1}$VERSION/" frontend/src-tauri/Cargo.lock
+          git diff --stat
+          git config user.name "Rojão AI Clipper (build)"
+          git config user.email "rogerlddoliveira@gmail.com"
+          git add frontend/src-tauri/Cargo.toml frontend/src-tauri/Cargo.lock
+          git commit -m "release: v$VERSION"
+          git push
+
+      # Os instaladores já estão no repositório de downloads: guardar a cópia
+      # aqui só consome a cota de armazenamento do Actions (0,5 GB no plano grátis).
+      # Só roda se tudo deu certo: numa falha, os arquivos ficam para refazer.
+      - name: Apagar os artefatos desta execução
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --paginate --jq '.artifacts[].id' |
+            while read -r id; do gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"; done
